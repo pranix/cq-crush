@@ -1,0 +1,11 @@
+count: 2
+empty: []
+items: [
+  { n: 1, name: "alpha" },
+  { n: 2, name: "beta" },
+]
+matrix: [[1, 2], [3, 4]]
+versions: [
+  { version: "0.1.0", tag: "v0.1.0" },
+  { version: "0.2.0", tag: "v0.2.0" },
+]

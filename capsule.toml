@@ -1,0 +1,16 @@
+[capsule]
+name        = "cq"
+version     = "0.1.0"
+description = "Print a value from a CAISON document by dotted path, from a file or stdin, with bracket indexes (the CAISON sibling of tq and jpath): JSON output by default, --raw for plain strings, --lines for one array element per line, --unwrap to strip confidence and annotation metadata."
+entry       = "src/cli.crush"
+language    = "crush"
+category    = "cli"
+
+[capabilities]
+required = ["fs.exists", "fs.read"]
+optional = []
+
+[[dependencies]]
+name = "caison_native"
+git = "https://github.com/nixpt/caison-native-crush"
+tag = "v0.1.1"

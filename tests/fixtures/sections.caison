@@ -1,0 +1,9 @@
+name: "svc"
+
+[server]
+host: "localhost"
+retries: 3
+
+[task.tickets]
+ci: true
+entry: "tasks/tickets.crush"

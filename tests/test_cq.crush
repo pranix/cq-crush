@@ -1,0 +1,175 @@
+import cq { cq_parse, cq_query, cq_unwrap }
+import crush_test { suite_new, suite_test, suite_covers, suite_run, assert_eq, assert_true }
+
+fn nl() {
+    return str.chr(10)
+}
+
+fn sample_text() {
+    return '@caison("1.0")' + nl() + 'name: "demo"' + nl() + "count: 3" + nl() + "ratio: 1.5" + nl() + "flag: true" + nl() + "nothing: null" + nl() + 'tags: ["a", "b"]' + nl() + "nested: { x: 1 }" + nl()
+}
+
+fn meta_text() {
+    return "temperature: 21.5 ~0.8" + nl() + 'port: 8080 @wip { owner: "foreman" }' + nl() + "ratio: 0.5 @note ~0.9" + nl() + '~"billing or refund issues": "route to support"' + nl() + 'accent: @synthesize("a complimentary color")' + nl() + 'readings: [1 ~0.5, "x" @note, 2]' + nl()
+}
+
+fn is_error(v) {
+    if conv.type_of(v) != "string" {
+        return false
+    }
+    return str.starts_with(v, "error:")
+}
+
+fn main() {
+    let s = suite_new("cq.crush", "tests/test_cq.crush")
+    suite_covers(s, "cq_parse")
+    suite_covers(s, "cq_query")
+    suite_covers(s, "cq_unwrap")
+
+    suite_test(s, "parse: scalars, array, nested object", || {
+        let doc = cq_parse(sample_text())
+        assert_true(is_error(doc) == false, "sample parses")
+        assert_eq(doc["name"], "demo", "name value")
+        assert_eq(doc["count"], 3.0, "count is a double")
+        assert_eq(doc["ratio"], 1.5, "ratio value")
+        assert_eq(doc["flag"], true, "flag value")
+        assert_true(doc["nothing"] == null, "nothing is null")
+        assert_eq(json.stringify(doc["tags"]), "[\"a\",\"b\"]", "tags array")
+        assert_eq(json.stringify(doc["nested"]), "{\"x\":1.0}", "nested object")
+    })
+
+    suite_test(s, "parse: empty document is an empty map", || {
+        let doc = cq_parse("")
+        assert_true(is_error(doc) == false, "empty parses")
+        assert_eq(json.stringify(doc), "{}", "empty doc renders {}")
+    })
+
+    suite_test(s, "parse: confidence node projects to a wrapper", || {
+        let doc = cq_parse(meta_text())
+        assert_eq(json.stringify(doc["temperature"]), "{\"$value\":21.5,\"$confidence\":0.8}", "confidence wrapper")
+    })
+
+    suite_test(s, "parse: annotation node projects to a wrapper", || {
+        let doc = cq_parse(meta_text())
+        assert_eq(json.stringify(doc["port"]), "{\"$value\":8080.0,\"$annotations\":[{\"name\":\"wip\",\"args\":null,\"properties\":{\"owner\":\"foreman\"}}]}", "annotation wrapper")
+        assert_eq(json.stringify(doc["ratio"]), "{\"$value\":0.5,\"$confidence\":0.9,\"$annotations\":[{\"name\":\"note\",\"args\":null,\"properties\":{}}]}", "confidence plus annotation wrapper")
+    })
+
+    suite_test(s, "parse: semantic key projects to its text", || {
+        let doc = cq_parse(meta_text())
+        assert_eq(doc["billing or refund issues"], "route to support", "semantic key value")
+    })
+
+    suite_test(s, "parse: synthesize projects to a $synthesize map", || {
+        let doc = cq_parse(meta_text())
+        assert_eq(json.stringify(doc["accent"]), "{\"$synthesize\":\"a complimentary color\"}", "synthesize projection")
+    })
+
+    suite_test(s, "parse: sections nest under their name", || {
+        let text = 'name: "svc"' + nl() + nl() + "[server]" + nl() + 'host: "localhost"' + nl() + "retries: 3" + nl()
+        let doc = cq_parse(text)
+        assert_eq(doc["server"]["host"], "localhost", "section host")
+        assert_eq(doc["server"]["retries"], 3.0, "section retries")
+    })
+
+    suite_test(s, "parse: dotted section name is one literal key", || {
+        let text = "[task.tickets]" + nl() + "ci: true" + nl()
+        let doc = cq_parse(text)
+        assert_eq(doc["task.tickets"]["ci"], true, "dotted section is a literal key")
+        assert_true(is_error(cq_query(doc, "task.tickets")), "dotted section is not addressable by path")
+    })
+
+    suite_test(s, "parse: non-ASCII string", || {
+        let doc = cq_parse('greeting: "héllo — wörld"' + nl())
+        assert_eq(doc["greeting"], "héllo — wörld", "non-ASCII value round-trips")
+    })
+
+    suite_test(s, "parse: invalid document is an error string with line/col", || {
+        let doc = cq_parse('name: "demo"' + nl() + "items: [1," + nl())
+        assert_true(is_error(doc), "invalid doc is an error")
+        assert_true(str.starts_with(doc, "error: line "), "error carries line/col")
+    })
+
+    suite_test(s, "query: scalar, nested, empty and dot paths", || {
+        let doc = cq_parse(sample_text())
+        assert_eq(cq_query(doc, "name"), "demo", "name query")
+        assert_eq(cq_query(doc, "count"), 3.0, "count query")
+        assert_eq(cq_query(doc, "nested.x"), 1.0, "nested query")
+        assert_eq(cq_query(doc, ".name"), "demo", "leading dot query")
+        assert_true(cq_query(doc, "") == doc, "empty path is the whole value")
+        assert_true(cq_query(doc, ".") == doc, "dot path is the whole value")
+    })
+
+    suite_test(s, "query: bracket and numeric-segment indexes", || {
+        let doc = cq_parse('items: [{ name: "alpha" }, { name: "beta" }]' + nl() + "matrix: [[1, 2], [3, 4]]" + nl())
+        assert_eq(cq_query(doc, ".items[0].name"), "alpha", "bracket query")
+        assert_eq(cq_query(doc, "items[1].name"), "beta", "bracket query second")
+        assert_eq(cq_query(doc, "items.0.name"), "alpha", "numeric segment query")
+        assert_eq(cq_query(doc, "matrix[1][0]"), 3.0, "double bracket query")
+        assert_eq(cq_query(doc["items"], "[1]"), doc["items"][1], "bare index query")
+    })
+
+    suite_test(s, "query: metadata segments address the wrapper", || {
+        let doc = cq_parse(meta_text())
+        assert_eq(cq_query(doc, "temperature.$confidence"), 0.8, "$confidence segment")
+        assert_eq(cq_query(doc, "temperature.$value"), 21.5, "$value segment")
+        assert_eq(cq_query(doc, "port.$annotations[0].name"), "wip", "$annotations segment")
+        assert_eq(cq_query(doc, "port.$annotations[0].properties.owner"), "foreman", "annotation property")
+        assert_eq(cq_query(doc, "accent.$synthesize"), "a complimentary color", "$synthesize segment")
+    })
+
+    suite_test(s, "query: semantic key text is one segment", || {
+        let doc = cq_parse(meta_text())
+        assert_eq(cq_query(doc, "billing or refund issues"), "route to support", "semantic key query")
+    })
+
+    suite_test(s, "query: non-ASCII key segment", || {
+        let doc = cq_parse('~"café ☕": "open"' + nl())
+        assert_eq(cq_query(doc, "café ☕"), "open", "non-ASCII segment query")
+    })
+
+    suite_test(s, "query: errors are loud error strings", || {
+        let doc = cq_parse(sample_text())
+        assert_eq(cq_query(doc, "capsule.nope"), "error: missing key: capsule.nope", "missing key")
+        assert_eq(cq_query(doc, "tags.x"), "error: not an index: x", "non-numeric segment on array")
+        assert_eq(cq_query(doc, "tags[9]"), "error: index out of bounds: 9", "out of bounds")
+        assert_eq(cq_query(doc, "name.first"), "error: cannot navigate into string at first", "navigate into scalar")
+        assert_eq(cq_query(doc, "tags[]"), "error: expected an index in brackets: tags[]", "empty brackets")
+        assert_eq(cq_query(doc, "a..b"), "error: empty segment in path: a..b", "double dot")
+        assert_eq(cq_query(doc, "name."), "error: empty segment in path: name.", "trailing dot")
+    })
+
+    suite_test(s, "unwrap: confidence and annotation wrappers strip to $value", || {
+        let doc = cq_parse(meta_text())
+        assert_eq(cq_unwrap(doc["temperature"]), 21.5, "confidence unwrap")
+        assert_eq(cq_unwrap(doc["port"]), 8080.0, "annotation unwrap")
+        assert_eq(cq_unwrap(doc["ratio"]), 0.5, "confidence plus annotation unwrap")
+    })
+
+    suite_test(s, "unwrap: recursive through maps and arrays", || {
+        let doc = cq_parse(meta_text())
+        assert_eq(json.stringify(cq_unwrap(doc["readings"])), "[1.0,\"x\",2.0]", "array of nodes unwraps")
+        let whole = cq_unwrap(doc)
+        assert_eq(whole["temperature"], 21.5, "whole doc temperature")
+        assert_eq(whole["port"], 8080.0, "whole doc port")
+        assert_eq(whole["billing or refund issues"], "route to support", "whole doc semantic key")
+    })
+
+    suite_test(s, "unwrap: synthesize and plain values pass through", || {
+        let doc = cq_parse(meta_text())
+        assert_eq(json.stringify(cq_unwrap(doc["accent"])), "{\"$synthesize\":\"a complimentary color\"}", "synthesize has no $value, left as-is")
+        assert_eq(cq_unwrap("plain"), "plain", "string passes through")
+        assert_eq(cq_unwrap(3.0), 3.0, "number passes through")
+        assert_true(cq_unwrap(null) == null, "null passes through")
+        assert_eq(json.stringify(cq_unwrap(cq_parse(sample_text()))), json.stringify(cq_parse(sample_text())), "metadata-free doc unchanged")
+    })
+
+    suite_test(s, "unwrap: a map is a node only when it has $value", || {
+        let plain = json.parse("{\"a\": 1, \"b\": {\"c\": 2}}")
+        assert_eq(json.stringify(cq_unwrap(plain)), "{\"a\":1,\"b\":{\"c\":2}}", "plain map rebuilt unchanged")
+        let node = json.parse("{\"$value\": {\"$value\": 2, \"$confidence\": 0.5}, \"$confidence\": 0.9}")
+        assert_eq(cq_unwrap(node), 2, "nested wrappers unwrap recursively")
+    })
+
+    suite_run(s, "cq", "")
+}

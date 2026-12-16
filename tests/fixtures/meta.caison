@@ -1,0 +1,7 @@
+# metadata primitives: confidence, annotation, semantic key, synthesize
+temperature: 21.5 ~0.8
+port: 8080 @wip { owner: "foreman" }
+ratio: 0.5 @note ~0.9
+~"billing or refund issues": "route to support"
+accent: @synthesize("a complimentary color")
+readings: [1 ~0.5, "x" @note, 2]

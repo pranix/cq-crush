@@ -1,0 +1,10 @@
+@caison("1.0")
+# sample document: scalars, array, nested flow object, non-ASCII
+name: "demo"
+count: 3
+ratio: 1.5
+flag: true
+nothing: null
+tags: ["a", "b"]
+nested: { x: 1 }
+greeting: "héllo — wörld"
