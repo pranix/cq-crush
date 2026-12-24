@@ -1,0 +1,37 @@
+// cq.crush -- library surface of cq.
+//
+// The implementation lives in src/cli.crush (the capsule entry):
+// the package is named "cq", so `import cq` resolves to the entry
+// file and cli.crush cannot import this module without an import
+// cycle (probed on Crush 0.13.0, crush-pkg check rejects it). This
+// module re-exports the pub helpers for consumers running with src/
+// on the import path (`import cq { cq_parse, cq_query, cq_unwrap }`
+// with -L src) and for the unit tests. Depending on the capsule
+// itself also works: the entry's pub functions are the same helpers.
+//
+//   cq_parse(text)       -> projection value, or "error: ..." string
+//                           carrying the parser's line/col message
+//   cq_query(value,path) -> addressed value, or "error: ..." string;
+//                           "" or "." is the whole value, metadata
+//                           nodes are returned as-is
+//   cq_unwrap(value)     -> value with every {$value, ...} metadata
+//                           node replaced by its $value, recursively
+//
+// Capabilities: fs.exists, fs.read. The helpers themselves are pure
+// (caison_native is zero-cap), but they live in the entry file next
+// to the CLI's file reading, and crush-run enforces capabilities
+// statically, so importing this surface needs the --fs grant.
+
+import cli
+
+pub fn cq_parse(text) -> any {
+    return cli.cq_parse(text)
+}
+
+pub fn cq_query(value, path) -> any {
+    return cli.cq_query(value, path)
+}
+
+pub fn cq_unwrap(value) -> any {
+    return cli.cq_unwrap(value)
+}

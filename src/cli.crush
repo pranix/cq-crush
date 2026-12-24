@@ -1,0 +1,499 @@
+// cli.crush -- cq: print a value from a CAISON document by dotted path.
+//
+// Usage:
+//   cq <file.caison> [dotted.path]      file in
+//   cq - [dotted.path]                  stdin in
+//   cq                                  stdin in, whole document
+//   cq data.caison .items[0].name       bracket path
+//   cq data.caison versions.0.version   numeric segments still work
+//   cq data.caison name --raw           plain string, no quotes
+//   cq data.caison tags --lines         one array element per line
+//   cq data.caison temperature --unwrap bare value, metadata stripped
+//   cq --help                           this message
+//
+// cq is the CAISON sibling of tq (TOML) and jpath (JSON): same path
+// syntax, same output modes. Parsing is caison_native (zero caps),
+// which projects a document to plain values: maps, arrays, strings,
+// floats (all CAISON numbers are doubles, so 3 prints as 3.0), bools,
+// null. A node with metadata projects to a wrapper map
+// {$value, $confidence?, $annotations?}; a semantic key projects to
+// its text as a plain key; @synthesize("...") projects to
+// {$synthesize: "..."}. Metadata nodes are returned as-is, so the
+// path segments $value / $confidence / $annotations address them
+// directly; --unwrap strips every wrapper recursively before printing.
+//
+// Why the implementation lives in the entry file: the package is
+// named "cq", so `import cq` resolves to this entry and src/cq.crush
+// cannot be imported from here (import cycle, probed on 0.13.0:
+// crush-pkg check rejects it). src/cq.crush re-exports the pub
+// helpers below for -L consumers and the unit tests; depending on
+// the capsule itself also works, the entry's pub functions are the
+// same helpers. File reading lives here, in the CLI entry.
+//
+// Library API (pub, also re-exported by src/cq.crush):
+//   cq_parse(text)       -> projection value, or "error: ..." string
+//                           carrying the parser's line/col message
+//   cq_query(value,path) -> addressed value, or "error: ..." string
+//   cq_unwrap(value)     -> value with every {$value, ...} metadata
+//                           node replaced by its $value, recursively
+// Error-string convention (capsule-deps pattern): a returned string
+// starting with "error:" is a failure. A document string value that
+// itself starts with "error:" is therefore indistinguishable from a
+// query error at the CLI; that ambiguity is inherent to the API.
+//
+// Behavior: the path is dotted segments. A leading dot is allowed
+// (`.items[0].name`), and segments may carry bracket indexes
+// (`items[0]`, bare `[0]`, `a[0][1]`). The numeric-segment form
+// (`versions.0.version`) still works. On a map a segment is a key
+// (semantic-key text with spaces is one segment, quoted by the
+// shell); on an array a segment must be all digits and is an index.
+// Default output is JSON: strings are JSON-quoted, objects and
+// arrays print as compact JSON via json.stringify (keys in
+// document order; stringify preserves insertion order on 0.13.0).
+// --raw prints string values bare; --lines prints arrays one element
+// per line, each element JSON-rendered (bare if --raw is also given).
+// Missing file, missing key, a bad path, a non-numeric segment on an
+// array, an out-of-bounds index, navigating into a scalar, an
+// unknown option, or a parse error prints `cq: error: ...` and
+// exits 1 -- loud failure, never silent. Empty stdin is an error;
+// an empty file is a valid empty document and prints {}.
+//
+// Capabilities needed (see `crush-run caps`):
+//   --fs: fs.exists, fs.read
+//   io.print / io.read_line are ambient; caison_native is zero-cap.
+// Note: crush-run enforces capabilities statically -- the program
+// references fs.* for file mode, so stdin mode still needs --fs
+// granted at launch even though it never calls fs.*. Importing the
+// library surface likewise needs the grant, because it lives in
+// this entry file. A zero-cap stdin-only build would need a
+// separate binary.
+// Note: errors print to stdout (0.13.0 has no stderr print); the
+// non-zero exit is what marks a failure.
+// Note: parse errors throw a string in caison_native; try/catch
+// does catch it on 0.13.0 (probed), so cq_parse wraps it as an
+// "error: line X, col Y: ..." string instead of crashing.
+
+import caison_native { parse }
+
+// Route error strings out of functions that otherwise return maps,
+// arrays, or scalars: 0.13.0 rejects the mixed return shapes, and
+// union annotations such as string|array do not parse.
+fn err(msg) -> any {
+    return msg
+}
+
+// Clamp a value to Any so heterogeneous branches type-check
+// (caison_native's as_any pattern).
+fn as_any(v) -> any {
+    return v
+}
+
+fn is_error(v) {
+    if conv.type_of(v) != "string" {
+        return false
+    }
+    return str.starts_with(v, "error:")
+}
+
+// True iff map m has key. Indexing a missing key throws, so scan the
+// keys instead of try/catch.
+fn has_key(m, key) {
+    let ks = collections.keys(m)
+    let i = 0
+    while i < len(ks) {
+        if ks[i] == key {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// True iff s is a non-empty run of ASCII digits. Char-wise:
+// str.char_at is char-indexed while len is byte-indexed on 0.13.0,
+// so a len bound would overrun on non-ASCII path segments.
+fn is_digits(s) {
+    if s == "" {
+        return false
+    }
+    let i = 0
+    while str.char_at(s, i) != "" {
+        let c = str.char_at(s, i)
+        if c < "0" || c > "9" {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Split a path on "." char-wise (str.split is not trusted with
+// non-ASCII segments on 0.13.0's mixed byte/char indexing).
+fn split_dots(path) {
+    let parts = []
+    let cur = ""
+    let i = 0
+    while str.char_at(path, i) != "" {
+        let c = str.char_at(path, i)
+        if c == "." {
+            parts.push(cur)
+            cur = ""
+        } else {
+            cur = cur + c
+        }
+        i = i + 1
+    }
+    parts.push(cur)
+    return parts
+}
+
+fn ok_res(val) {
+    return {"ok": true, "value": val, "error": ""}
+}
+
+fn err_res(msg) {
+    return {"ok": false, "value": null, "error": msg}
+}
+
+// Parse one dot-segment, which may carry bracket indexes: "items[0]"
+// -> ["items", "0"]; "[0]" -> ["0"]; "a[0][1]" -> ["a", "0", "1"].
+// Bracket contents must be digits; after a ] the next char must be [
+// or the end of the segment. Returns {ok, segments, error}.
+fn parse_part(part, path) {
+    let segs = []
+    let cur = ""
+    let just_closed = false
+    let i = 0
+    while str.char_at(part, i) != "" {
+        let c = str.char_at(part, i)
+        if c == "[" {
+            if cur != "" {
+                segs.push(cur)
+                cur = ""
+            }
+            just_closed = false
+            let j = i + 1
+            let digits = ""
+            while str.char_at(part, j) != "" {
+                let d = str.char_at(part, j)
+                if d < "0" || d > "9" {
+                    break
+                }
+                digits = digits + d
+                j = j + 1
+            }
+            if digits == "" {
+                return err_res("expected an index in brackets: " + path)
+            }
+            if str.char_at(part, j) != "]" {
+                return err_res("expected ] after index in path: " + path)
+            }
+            segs.push(digits)
+            just_closed = true
+            i = j + 1
+        } else if c == "]" {
+            return err_res("unexpected ] in path: " + path)
+        } else {
+            if just_closed {
+                return err_res("expected . or [ after ] in path: " + path)
+            }
+            cur = cur + c
+            i = i + 1
+        }
+    }
+    if cur != "" {
+        segs.push(cur)
+    }
+    return ok_res(segs)
+}
+
+// Parse a full path into segments. "" and "." are the whole document;
+// a leading dot is allowed and dropped; "a..b" and a trailing dot are
+// errors. Returns {ok, segments, error}.
+fn parse_path(path) {
+    if path == "" || path == "." {
+        return ok_res([])
+    }
+    let parts = split_dots(path)
+    let start = 0
+    if parts[0] == "" {
+        start = 1
+    }
+    let segs = []
+    let i = start
+    while i < len(parts) {
+        let part = parts[i]
+        if part == "" {
+            return err_res("empty segment in path: " + path)
+        }
+        let r = parse_part(part, path)
+        if r.ok == false {
+            return r
+        }
+        let j = 0
+        while j < len(r.value) {
+            segs.push(r.value[j])
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return ok_res(segs)
+}
+
+// Parse CAISON text to its JSON projection value (the document root
+// is always a map). On a parse error, returns an "error: ..."
+// string carrying the parser's "line X, col Y: message".
+pub fn cq_parse(text) -> any {
+    try {
+        let doc = parse(text)
+        return as_any(doc["value"])
+    } catch e {
+        return err("error: " + e)
+    }
+    return err("error: parse failed")
+}
+
+// Navigate a projection value by path ("" or "." = the whole value).
+// Metadata nodes are returned as-is. On failure, returns an
+// "error: ..." string.
+pub fn cq_query(value, path) -> any {
+    let parsed = parse_path(path)
+    if parsed.ok == false {
+        return err("error: " + parsed.error)
+    }
+    let segs = parsed.value
+    let cur = value
+    let i = 0
+    while i < len(segs) {
+        let seg = segs[i]
+        let t = conv.type_of(cur)
+        if t == "map" {
+            if has_key(cur, seg) == false {
+                return err("error: missing key: " + path)
+            }
+            cur = cur[seg]
+        } else if t == "array" {
+            if is_digits(seg) == false {
+                return err("error: not an index: " + seg)
+            }
+            let idx = conv.to_int(seg)
+            if idx < 0 || idx >= len(cur) {
+                return err("error: index out of bounds: " + seg)
+            }
+            cur = cur[idx]
+        } else {
+            return err("error: cannot navigate into " + t + " at " + seg)
+        }
+        i = i + 1
+    }
+    return as_any(cur)
+}
+
+// Replace every metadata node -- a map with a $value key -- by its
+// $value, recursively through maps and arrays. A {$synthesize: ...}
+// map has no $value key and is left as-is. Scalars pass through.
+pub fn cq_unwrap(value) -> any {
+    let t = conv.type_of(value)
+    if t == "map" {
+        if has_key(value, "$value") {
+            return as_any(cq_unwrap(value["$value"]))
+        }
+        let out = {}
+        let ks = collections.keys(value)
+        let i = 0
+        while i < len(ks) {
+            out[ks[i]] = cq_unwrap(value[ks[i]])
+            i = i + 1
+        }
+        return as_any(out)
+    }
+    if t == "array" {
+        let out = []
+        let i = 0
+        while i < len(value) {
+            out.push(cq_unwrap(value[i]))
+            i = i + 1
+        }
+        return as_any(out)
+    }
+    return as_any(value)
+}
+
+// Default render: everything as JSON via json.stringify -- strings
+// quoted, maps and arrays compact, keys in insertion order.
+fn render(value) {
+    return json.stringify(value)
+}
+
+// Raw render: string values bare, everything else as JSON.
+fn render_raw(value) {
+    if conv.type_of(value) == "string" {
+        return value
+    }
+    return json.stringify(value)
+}
+
+// Lines render: arrays become one rendered element per line; anything
+// else is a single line. raw picks the raw renderer for strings.
+fn render_lines(value, raw) {
+    let out = []
+    if conv.type_of(value) == "array" {
+        let i = 0
+        while i < len(value) {
+            if raw {
+                out.push(render_raw(value[i]))
+            } else {
+                out.push(render(value[i]))
+            }
+            i = i + 1
+        }
+        return out
+    }
+    if raw {
+        out.push(render_raw(value))
+    } else {
+        out.push(render(value))
+    }
+    return out
+}
+
+// Read all of stdin, one line at a time (io.read_line returns null at
+// EOF), and join the lines with newlines. Empty stdin is an error.
+// Returns {ok, text, error}.
+fn read_stdin() {
+    let lines = []
+    let n = 0
+    let line = io.read_line()
+    while line != null {
+        lines.push(line)
+        n = n + 1
+        line = io.read_line()
+    }
+    if n == 0 {
+        return err_res("empty input")
+    }
+    let text = ""
+    let i = 0
+    while i < len(lines) {
+        text = text + lines[i] + str.chr(10)
+        i = i + 1
+    }
+    return ok_res(text)
+}
+
+fn print_usage() {
+    io.print("usage: cq <file.caison> [dotted.path] | cq - [dotted.path] | cq")
+    io.print("  cq data.caison .items[0].name       bracket path")
+    io.print("  cq data.caison versions.0.version   numeric segments still work")
+    io.print("  cq data.caison name --raw           plain string, no quotes")
+    io.print("  cq data.caison tags --lines         one array element per line")
+    io.print("  cq data.caison temperature --unwrap bare value, metadata stripped")
+    io.print("  echo 'a: 1' | cq - a                stdin in")
+    io.print("  cq --help                           this message")
+    return 0
+}
+
+fn fail(msg) {
+    io.print("cq: " + msg)
+    sys.exit(1)
+    return 0
+}
+
+fn main() {
+    let args = sys.args()
+    let raw = false
+    let lines_flag = false
+    let unwrap = false
+    let pos = []
+    let i = 0
+    while i < len(args) {
+        let a = args[i]
+        if a == "--raw" {
+            raw = true
+        } else if a == "--lines" {
+            lines_flag = true
+        } else if a == "--unwrap" {
+            unwrap = true
+        } else if a == "--help" {
+            print_usage()
+            sys.exit(0)
+        } else if str.starts_with(a, "-") {
+            if a == "-" {
+                pos.push(a)
+            } else {
+                io.print("cq: error: unknown option: " + a)
+                print_usage()
+                sys.exit(1)
+            }
+        } else {
+            pos.push(a)
+        }
+        i = i + 1
+    }
+    if len(pos) > 2 {
+        io.print("cq: error: too many arguments")
+        print_usage()
+        sys.exit(1)
+    }
+    let file = ""
+    let path = ""
+    let use_stdin = false
+    if len(pos) == 0 {
+        use_stdin = true
+    } else if len(pos) == 1 {
+        if pos[0] == "-" {
+            use_stdin = true
+        } else {
+            file = pos[0]
+        }
+    } else {
+        file = pos[0]
+        path = pos[1]
+        if file == "-" {
+            use_stdin = true
+        }
+    }
+    let text = ""
+    if use_stdin {
+        let r = read_stdin()
+        if r.ok == false {
+            fail("error: " + r.error)
+            return 1
+        }
+        text = r.value
+    } else {
+        // Note: fs.exists returns 1/0 (int), not a bool -- `== false`
+        // never matches it. Use `!` for the existence guard.
+        if !fs.exists(file) {
+            fail("error: no such file: " + file)
+            return 1
+        }
+        text = fs.read(file)
+    }
+    let doc = cq_parse(text)
+    if is_error(doc) {
+        fail(doc)
+        return 1
+    }
+    let result = cq_query(doc, path)
+    if is_error(result) {
+        fail(result)
+        return 1
+    }
+    if unwrap {
+        result = cq_unwrap(result)
+    }
+    if lines_flag {
+        let out = render_lines(result, raw)
+        let k = 0
+        while k < len(out) {
+            io.print(out[k])
+            k = k + 1
+        }
+    } else if raw {
+        io.print(render_raw(result))
+    } else {
+        io.print(render(result))
+    }
+    return 0
+}
