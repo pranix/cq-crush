@@ -74,7 +74,7 @@ echo ""
 echo "=== 2. Capability audit on src/cli.crush ==="
 CAPS_OUT="$("$CRUSH_RUN" caps -L "$ROOT/src" -L "$CAISON_NATIVE_SRC" "$ROOT/src/cli.crush")"
 echo "$CAPS_OUT"
-echo "$CAPS_OUT" | grep -qF -- "    --fs: fs.exists, fs.read" \
+echo "$CAPS_OUT" | grep -qE -- "^    --fs(-read-only)?: fs\.exists, fs\.read$" \
     || fail "caps must list exactly fs.exists, fs.read"
 if echo "$CAPS_OUT" | grep -qF -- "--polyglot"; then
     fail "caps must not list polyglot"
